@@ -2,18 +2,20 @@
 # Script by pifroggi https://github.com/pifroggi/vs_grain
 # or tepete and pifroggi on Discord
 
+import warnings
 import vapoursynth as vs
-from math import ceil, exp
+from ctypes import c_float
+from math import ceil, exp, floor, isfinite, pi, sqrt
 
 core = vs.core
 
-def _opacity_mask(luma, opacity_dark, opacity_mid, opacity_bright, peak=1.0):
+def _opacity_expr(opacity_dark, opacity_mid, opacity_bright, peak=1.0):
     thresh1, thresh2, thresh3, thresh4 = 0.176, 0.333, 0.549, 0.784
     span1 = (thresh2 - thresh1) * peak
     span2 = (thresh4 - thresh3) * peak
-    ramp1 = f"x {thresh1 * peak} - {span1} / 0 max 1 min {opacity_mid * peak}   {opacity_dark * peak} - * {opacity_dark * peak} +"
-    ramp2 = f"x {thresh3 * peak} - {span2} / 0 max 1 min {opacity_bright * peak} {opacity_mid * peak} - * {opacity_mid * peak}  +"
-    return core.zexpr.Expr(luma, expr=f"x {thresh2 * peak} < {ramp1} x {thresh3 * peak} < {opacity_mid * peak} {ramp2} ? ?")
+    ramp1 = f"x {thresh1 * peak} - {span1} / 0 max 1 min {opacity_mid - opacity_dark} * {opacity_dark} +"
+    ramp2 = f"x {thresh3 * peak} - {span2} / 0 max 1 min {opacity_bright - opacity_mid} * {opacity_mid} +"
+    return f"x {thresh2 * peak} < {ramp1} x {thresh3 * peak} < {opacity_mid} {ramp2} ? ?"
 
 def _fgrain_blur(clip, sigma=0.8, planes=None):
     # gauss blur that scales like fgrain's blur
@@ -25,8 +27,42 @@ def _fgrain_blur(clip, sigma=0.8, planes=None):
     matrix = [1023.0 * exp(-(x*x) / (2*fgrain_sigma*fgrain_sigma)) for x in range(-radius, radius + 1)]
     return clip.std.Convolution(matrix=matrix, divisor=sum(matrix), planes=planes, mode="hv")
 
+def _fast_check(width, height, iterations, size, blur):
+    # match vszip check including float32 grid rounding
+    radius = c_float(size).value
+    spread = c_float(blur).value ** 2
+    step = c_float(1.0 / ceil(c_float(1.0 / radius).value)).value
+    min_cells = ceil(radius * sqrt(2 * pi) / step)
+    cells = max(min_cells, ceil(max(0.25, spread / 8) / step - 1e-6))
+    if cells > floor(spread / (2 * step)):
+        return f"blur={blur} is too low for size={size}"
+    if cells > 256:
+        return f"size={size} is too small for blur={blur}"
 
-def fgrain(clip, iterations=800, size=0.3, deviation=0.0, blur=0.8, opacity=0.5, fast=False):
+    bin_size = cells * step
+    variance = spread * spread - bin_size * bin_size / 12
+    if pi * radius * radius / (bin_size * bin_size) > 0.5 or variance <= 0:
+        return f"size={size} and blur={blur} are incompatible"
+
+    # include filter border on both sides of the frame
+    reach = 3.5 * sqrt(variance)
+    start = floor(-reach / bin_size - 0.5) - 1
+    end_x = ceil((width - 1 + reach) / bin_size - 0.5) + 1
+    end_y = ceil((height - 1 + reach) / bin_size - 0.5) + 1
+    cols, rows = end_x - start + 1, end_y - start + 1
+    if (max(cols, width) * rows >= 2**27 or rows >= 4 * 65535 or
+            max(end_x + 1, end_y + 1, -start) * cells >= 2**31 - 1):
+        return f"the resolution ({width}x{height}) is too high for these settings"
+
+    # minimum bin size and spread/8 bound keep tiles within the 15872 byte shader
+    tile_width = ceil((127 + 2 * reach) / bin_size) + 3
+    work = tile_width / (128 / bin_size) * cols * rows * cells * cells
+    if work > max(400, 16 * iterations) * width * height:
+        return f"iterations={iterations} is too low for these settings"
+    return None
+
+
+def fgrain(clip, iterations=800, size=0.1, deviation=0.0, blur=0.8, opacity=1.5, fast=True):
     """Realistic film grain generator. Grain is only applied to luma.
 
     Args:
@@ -35,8 +71,8 @@ def fgrain(clip, iterations=800, size=0.3, deviation=0.0, blur=0.8, opacity=0.5,
         size: Average size of grain particles.
         deviation: Deviation of size, or how much variation there is in the size of grain particles. High values can cause bad outputs, use with caution.
         blur: Blur strength to generate smoother grain.
-        opacity: Opacity of grain. Can be a list `[0.5, 1.0, 0.5]` for shadows/midtones/highlights, or a single value for everything.
-        fast: Uses a much  faster approximate grain generation.
+        opacity: Opacity of grain. Can be a list for `[shadows, midtones, highlights]`, or a single value for everything. Can go above `1.0`.
+        fast: Uses a much faster approximate grain generation algorithm whenever possible. Will warn if the current settings don't allow that.
     """
     
     # checks
@@ -58,15 +94,19 @@ def fgrain(clip, iterations=800, size=0.3, deviation=0.0, blur=0.8, opacity=0.5,
         raise ValueError("vs_grain.fgrain: Blur strength can not be negative.")
     if not isinstance(fast, bool):
         raise TypeError("vs_grain.fgrain: Fast must be either True or False.")
-    if isinstance(opacity, (list, tuple)):
-        if len(opacity) != 3:
-            raise ValueError("vs_grain.fgrain: Opacity must be a single value, or a list for [shadows, midtones, highlights].")
-        opacity_dark,  opacity_mid,  opacity_bright = map(float, opacity)
-    else:
-        opacity_dark = opacity_mid = opacity_bright = float(opacity)
-    if not all(0.0 <= x <= 1.0 for x in (opacity_dark, opacity_mid, opacity_bright)):
-        raise ValueError("vs_grain.fgrain: Opacity values must be in the 0-1 range.")
-    if opacity_dark == opacity_mid == opacity_bright == 0.0:
+    if not isinstance(opacity, (list, tuple)):
+        opacity = (opacity,) * 3
+    if len(opacity) != 3:
+        raise ValueError("vs_grain.fgrain: Opacity must be a single value, or a list for [shadows, midtones, highlights].")
+    opacities = tuple(map(float, opacity))
+    if not all(isfinite(x) and x >= 0.0 for x in opacities):
+        raise ValueError("vs_grain.fgrain: Opacity values must be finite and nonnegative.")
+    if fast:
+        reason = _fast_check(clip.width, clip.height, iterations, size, blur)
+        if reason:
+            warnings.warn(f"vs_grain.fgrain: Fast mode is unavailable because {reason}. Falling back to exact mode.", UserWarning, stacklevel=2)
+    
+    if max(opacities) == 0.0:
         return clip
     
     # get luma plane
@@ -89,11 +129,12 @@ def fgrain(clip, iterations=800, size=0.3, deviation=0.0, blur=0.8, opacity=0.5,
         luma_grain = core.std.GPUDownload(luma_grain)
     
     # merge grain
-    if (opacity_dark == opacity_mid == opacity_bright):
-        luma_grain = core.std.Merge(luma, luma_grain, weight=opacity_dark)
+    uniform = len(set(opacities)) == 1
+    if uniform and opacities[0] <= 1.0:
+        luma_grain = core.std.Merge(luma, luma_grain, weight=opacities[0])
     else:
-        mask = _opacity_mask(luma, opacity_dark, opacity_mid, opacity_bright, peak=1.0)
-        luma_grain = core.std.MaskedMerge(luma, luma_grain, mask)
+        weight = str(opacities[0]) if uniform else _opacity_expr(*opacities)
+        luma_grain = core.zexpr.Expr([luma, luma_grain], expr=f"x y x - {weight} * +")
     
     # convert back
     if luma_grain.format.id != luma_format:
@@ -110,7 +151,7 @@ def overlay(clip, grain, blend_mode="overlay", size=1.0, blur=0.0, opacity=1.0, 
 
     Args:
         clip: Clip to apply grain to. Must be in YUV or GRAY format. Can be CPU or GPU residency.
-        grain: Grain on a 50% gray background. Must match the base clip's format and residency.
+        grain: Grain on a 50% gray background. Must be the same format and residency as the base clip.
         blend_mode: Method used to blend the grain clip with the base clip.
             * `grainshow` Shows the grain without blending.  
             * `grainmerge` Grain is applied everywhere with the same impact.  
@@ -121,7 +162,7 @@ def overlay(clip, grain, blend_mode="overlay", size=1.0, blur=0.0, opacity=1.0, 
             * `vividlight` Dark grains get stronger in shadows and bright grains get stronger in highlights.
         size: Multiplicator to resize grain clip.
         blur: Blur strength to smooth the grain by blurring the grain clip.
-        opacity: Opacity of grain clip. Can be a list `[0.5, 1.0, 0.5]` for shadows/midtones/highlights, or a single value for everything.
+        opacity: Opacity of grain. Can be a list for `[shadows, midtones, highlights]`, or a single value for everything. Can go above `1.0`.
         planes: Which planes should be affected by the grain clip. Any unmentioned planes will simply be copied.
             If nothing is set, the grain will be applied to all planes.
     """
@@ -148,18 +189,15 @@ def overlay(clip, grain, blend_mode="overlay", size=1.0, blur=0.0, opacity=1.0, 
     if blur < 0:
         raise ValueError("vs_grain.overlay: Blur strength can not be negative.")
     if blur > 2:
-        raise ValueError("vs_grain.overlay: Blur strength can not be larger than 2. Increase size instead.")
+        raise ValueError("vs_grain.overlay: Blur strength can not be larger than 2.0. Increase size instead.")
     
-    if isinstance(opacity, (list, tuple)):
-        if len(opacity) != 3:
-            raise ValueError("vs_grain.overlay: Opacity must be a single value, or a list for [shadows, midtones, highlights].")
-        opacity_dark,  opacity_mid,  opacity_bright = map(float, opacity)
-    else:
-        opacity_dark = opacity_mid = opacity_bright = float(opacity)
-    uniform_opacity = opacity_dark == opacity_mid == opacity_bright
-    if not all(0.0 <= x <= 1.0 for x in (opacity_dark, opacity_mid, opacity_bright)):
-        raise ValueError("vs_grain.overlay: Opacity values must be in the 0-1 range.")
-    
+    if not isinstance(opacity, (list, tuple)):
+        opacity = (opacity,) * 3
+    if len(opacity) != 3:
+        raise ValueError("vs_grain.overlay: Opacity must be a single value, or a list for [shadows, midtones, highlights].")
+    opacities = tuple(map(float, opacity))
+    if not all(isfinite(x) and x >= 0.0 for x in opacities):
+        raise ValueError("vs_grain.overlay: Opacity values must be finite and not negative.")
     num_planes = clip.format.num_planes
     if planes is None:
         planes = list(range(num_planes))
@@ -172,7 +210,7 @@ def overlay(clip, grain, blend_mode="overlay", size=1.0, blur=0.0, opacity=1.0, 
     if any(p < 0 or p >= num_planes for p in planes):
         raise ValueError("vs_grain.overlay: Invalid plane index specified.")
     
-    if opacity_dark == opacity_mid == opacity_bright == 0.0:
+    if max(opacities) == 0.0:
         return clip
     
     sub_w = 1 << clip.format.subsampling_w
@@ -180,10 +218,10 @@ def overlay(clip, grain, blend_mode="overlay", size=1.0, blur=0.0, opacity=1.0, 
     
     # set peaks
     int_format = clip.format.sample_type == vs.INTEGER
-    neutrals   = [( 1 << (clip.format.bits_per_sample  - 1)) if int_format else 0.5] * num_planes
-    peaks      = [((1 <<  clip.format.bits_per_sample) - 1)  if int_format else 1.0] * num_planes
-    factors    = [( 1 <<  clip.format.bits_per_sample)       if int_format else 1.0] * num_planes
-    
+    factor = 1 << clip.format.bits_per_sample if int_format else 1.0
+    neutral = factor // 2 if int_format else 0.5
+    peak = factor - 1 if int_format else 1.0
+
     # resize grain
     if size != 1.0:
         new_w = max(sub_w, (round(grain.width  * size) // sub_w) * sub_w)
@@ -231,38 +269,28 @@ def overlay(clip, grain, blend_mode="overlay", size=1.0, blur=0.0, opacity=1.0, 
     except KeyError:
         raise ValueError("vs_grain.overlay: Invalid blend mode specified.")
 
-    # build exprs for each plane
-    exprs = [""] * num_planes        # set all planes to "" which means fast plane copy
-    for plane in range(num_planes):  # loop trough planes and set appropriate expr
-        if plane not in planes:      # don't add expr if plane is not selected
-            continue
+    # build exprs and blend
+    blend = blend_expr.format(X="x", Y="y", neutral=neutral, peak=peak, factor=factor)
+    chroma = blend
+    if not int_format and num_planes > 1:
+        shifted = blend_expr.format(X="xs@", Y="ys@", neutral=neutral, peak=peak, factor=factor)
+        chroma = f"x 0.5 + xs! y 0.5 + ys! {shifted} 0.5 -"
+    inputs = [clip, grain]
+    weight = opacities[0]
+    if len(set(opacities)) > 1:
+        weight = _opacity_expr(*opacities, peak=peak)
+        if 1 in planes or 2 in planes:
+            luma = core.std.ShufflePlanes(clip, 0, vs.GRAY)
+            mask = core.zexpr.Expr(luma, expr=weight, format=vs.GRAYS)
+            mask = core.std.ShufflePlanes(mask, [0, 0, 0], vs.YUV, prop_src=clip)
+            mask = core.resize.Bilinear(mask, format=clip.format.replace(sample_type=vs.FLOAT, bits_per_sample=32))
+            inputs.append(mask)
+            weight = "z"
 
-        # when clip is YUV and float, shift UV planes into 0-1 range
-        if (clip.format.color_family == vs.YUV and clip.format.sample_type == vs.FLOAT) and plane in (1, 2):
-            pre   = "x 0.5 + xs! y 0.5 + ys!"  # shift both inputs up and store
-            main  = blend_expr.format(X="xs@", Y="ys@", neutral=neutrals[plane], peak=peaks[plane], factor=factors[plane])
-            post  = "0.5 -"                    # shift result back down
-            blend = f"{pre} {main} {post}"
-        # for normal planes just use x and y directly
-        else:
-            blend = blend_expr.format(X="x",   Y="y",   neutral=neutrals[plane], peak=peaks[plane], factor=factors[plane])
-
-        # if opacity is uniform, merge directly with the expression
-        if uniform_opacity and opacity_mid != 1.0:
-            exprs[plane] = f"x {blend} x - {opacity_mid} * +"
-        else:
-            exprs[plane] = blend
-
-    # merge grain onto clip with build exprs
-    grain = core.zexpr.Expr([clip, grain], expr=exprs)
-    if uniform_opacity:
-        return grain
-
-    # build opacity mask
-    mask = clip
-    if clip.format.color_family == vs.YUV:
-        mask = core.std.ShufflePlanes(mask, 0, vs.GRAY)
-    mask = _opacity_mask(mask, opacity_dark, opacity_mid, opacity_bright, peaks[0])
-
-    # merge grain onto clip
-    return core.std.MaskedMerge(clip, grain, mask, planes=planes)
+    exprs = [""] * num_planes
+    for plane in planes:
+        result = blend if plane == 0 else chroma
+        if weight != 1.0:
+            result = f"x {result} x - {weight} * +"
+        exprs[plane] = result
+    return core.zexpr.Expr(inputs, expr=exprs)
