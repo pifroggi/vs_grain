@@ -100,7 +100,7 @@ def fgrain(clip, iterations=800, size=0.1, deviation=0.0, blur=0.8, opacity=1.5,
         raise ValueError("vs_grain.fgrain: Opacity must be a single value, or a list for [shadows, midtones, highlights].")
     opacities = tuple(map(float, opacity))
     if not all(isfinite(x) and x >= 0.0 for x in opacities):
-        raise ValueError("vs_grain.fgrain: Opacity values must be finite and nonnegative.")
+        raise ValueError("vs_grain.fgrain: Opacity values must be finite and not negative.")
     if fast:
         reason = _fast_check(clip.width, clip.height, iterations, size, blur)
         if reason:
@@ -282,8 +282,8 @@ def overlay(clip, grain, blend_mode="overlay", size=1.0, blur=0.0, opacity=1.0, 
         if 1 in planes or 2 in planes:
             luma = core.std.ShufflePlanes(clip, 0, vs.GRAY)
             mask = core.zexpr.Expr(luma, expr=weight, format=vs.GRAYS)
-            mask = core.std.ShufflePlanes(mask, [0, 0, 0], vs.YUV, prop_src=clip)
-            mask = core.resize.Bilinear(mask, format=clip.format.replace(sample_type=vs.FLOAT, bits_per_sample=32))
+            mask = core.std.ShufflePlanes(mask, [0, 0, 0], vs.YUV)
+            mask = core.resize.Point(mask, format=clip.format.replace(sample_type=vs.FLOAT, bits_per_sample=32))
             inputs.append(mask)
             weight = "z"
 
