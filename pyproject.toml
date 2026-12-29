@@ -26,9 +26,9 @@ classifiers = [
 ]
 
 dependencies = [
-	"vapoursynth>=74",
-	"vapoursynth-akarin",
-	"vapoursynth-vszipcu"
+	"vapoursynth>=82",
+	"vapoursynth-zexpr>=0.3.0",
+	"vapoursynth-vszip>=25.0.0"
 ]
 
 [project.urls]
