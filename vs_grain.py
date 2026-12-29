@@ -13,23 +13,7 @@ def _opacity_mask(luma, opacity_dark, opacity_mid, opacity_bright, peak=1.0):
     span2 = (thresh4 - thresh3) * peak
     ramp1 = f"x {thresh1 * peak} - {span1} / 0 max 1 min {opacity_mid * peak}   {opacity_dark * peak} - * {opacity_dark * peak} +"
     ramp2 = f"x {thresh3 * peak} - {span2} / 0 max 1 min {opacity_bright * peak} {opacity_mid * peak} - * {opacity_mid * peak}  +"
-    return core.akarin.Expr(luma, expr=f"x {thresh2 * peak} < {ramp1} x {thresh3 * peak} < {opacity_mid * peak} {ramp2} ? ?")
-
-def _masked_merge(clipa, clipb, mask, planes):
-    # makes maskedmerge work on half float formats
-    clipa_format = clipa.format
-    clipa_planes = clipa_format.num_planes
-    if clipa_format.sample_type == vs.FLOAT and clipa_format.bits_per_sample == 16 and vs.__version__.release_major < 78:
-        planes_selected = [i in planes for i in range(clipa_planes)]
-        if clipa_planes > 1:
-            if mask.format.color_family == vs.GRAY and (clipa_format.subsampling_w or clipa_format.subsampling_h):
-                mask_sub = core.resize.Point(mask, width=clipa.width  >> clipa_format.subsampling_w, height=clipa.height >> clipa_format.subsampling_h)
-                mask = core.std.ShufflePlanes([mask, mask_sub, mask_sub], planes=[0, 0, 0], colorfamily=clipa_format.color_family)
-            else:
-                mask = core.std.ShufflePlanes(mask, planes=[0] * clipa_planes, colorfamily=clipa_format.color_family)
-        expr = ["x 1 z - * y z * +" if selected else "" for selected in planes_selected]
-        return core.akarin.Expr([clipa, clipb, mask], expr=expr)
-    return core.std.MaskedMerge(clipa, clipb, mask, planes=planes)
+    return core.zexpr.Expr(luma, expr=f"x {thresh2 * peak} < {ramp1} x {thresh3 * peak} < {opacity_mid * peak} {ramp2} ? ?")
 
 def _fgrain_blur(clip, sigma=0.8, planes=None):
     # gauss blur that scales like fgrain's blur
@@ -39,27 +23,20 @@ def _fgrain_blur(clip, sigma=0.8, planes=None):
     
     radius = max(1, ceil(fgrain_sigma * 3))
     matrix = [1023.0 * exp(-(x*x) / (2*fgrain_sigma*fgrain_sigma)) for x in range(-radius, radius + 1)]
-    divisor = sum(matrix)
-    if not (clip.format.sample_type == vs.FLOAT and clip.format.bits_per_sample == 16) or vs.__version__.release_major >= 78:  # use std.convolution for everything except 16-bit float
-        return clip.std.Convolution(matrix=matrix, divisor=divisor, planes=planes, mode="hv")
-    
-    hori = " ".join(f"x[{i},0]:c {weight} *" + (" +" if i > -radius else "") for i, weight in zip(range(-radius, radius + 1), matrix)) + f" {divisor} /"
-    vert = " ".join(f"x[0,{i}]:c {weight} *" + (" +" if i > -radius else "") for i, weight in zip(range(-radius, radius + 1), matrix)) + f" {divisor} /"
-    expr = [hori if planes is None or p in planes else "" for p in range(clip.format.num_planes)]
-    return core.akarin.Expr([core.akarin.Expr([clip], expr, boundary=0)], [vert if planes is None or p in planes else "" for p in range(clip.format.num_planes)], boundary=0)
+    return clip.std.Convolution(matrix=matrix, divisor=sum(matrix), planes=planes, mode="hv")
 
 
-def fgrain(clip, iterations=800, size=0.3, deviation=0.0, blur=0.8, opacity=0.5, num_streams=1):
-    """Realistic film grain generator. Grain is only applied to luma. Requires an Nvidia GPU.
+def fgrain(clip, iterations=800, size=0.3, deviation=0.0, blur=0.8, opacity=0.5, fast=False):
+    """Realistic film grain generator. Grain is only applied to luma.
 
     Args:
-        clip: Clip to apply grain to. Must be in YUV or GRAY format.
+        clip: Clip to apply grain to. Must be in YUV or GRAY format. Can be CPU or GPU residency.
         iterations: Higher values look more realistic. Lower values are faster but result in grain that looks less natural.
         size: Average size of grain particles.
         deviation: Deviation of size, or how much variation there is in the size of grain particles. High values can cause bad outputs, use with caution.
         blur: Blur strength to generate smoother grain.
         opacity: Opacity of grain. Can be a list `[0.5, 1.0, 0.5]` for shadows/midtones/highlights, or a single value for everything.
-        num_streams: Number of parallel GPU streams. For high end GPUs higher can be a bit faster, but requires more VRAM.
+        fast: Uses a much  faster approximate grain generation.
     """
     
     # checks
@@ -79,10 +56,8 @@ def fgrain(clip, iterations=800, size=0.3, deviation=0.0, blur=0.8, opacity=0.5,
         raise ValueError("vs_grain.fgrain: Grain deviation can not be negative.")
     if blur < 0:
         raise ValueError("vs_grain.fgrain: Blur strength can not be negative.")
-    if not isinstance(num_streams, int) or isinstance(num_streams, bool):
-        raise TypeError("vs_grain.fgrain: Number of parallel GPU streams (num_streams) must be an integer.")
-    if num_streams < 1:
-        raise ValueError("vs_grain.fgrain: Number of parallel GPU streams (num_streams) must be at least 1.")
+    if not isinstance(fast, bool):
+        raise TypeError("vs_grain.fgrain: Fast must be either True or False.")
     if isinstance(opacity, (list, tuple)):
         if len(opacity) != 3:
             raise ValueError("vs_grain.fgrain: Opacity must be a single value, or a list for [shadows, midtones, highlights].")
@@ -105,8 +80,13 @@ def fgrain(clip, iterations=800, size=0.3, deviation=0.0, blur=0.8, opacity=0.5,
         luma = core.resize.Point(luma, format=vs.GRAYS)
     
     # generate grain
-    luma_grain = core.akarin.PropExpr(luma, lambda: dict(FGRAIN_SEED_OFFSET="N width *"))
-    luma_grain = core.vszipcu.FGrain(luma_grain, num_iterations=iterations, grain_radius_mean=size, grain_radius_std=deviation, sigma=blur, num_streams=num_streams)
+    luma_grain = core.zexpr.PropExpr(luma, lambda: dict(FGRAIN_SEED_OFFSET="N width *"))
+    luma_grain = core.std.GPUUpload(luma_grain)
+    luma_grain = core.vszip.FGrain(luma_grain, num_iterations=iterations, grain_radius_mean=size, grain_radius_std=deviation, sigma=blur, mode=0 if fast else 1)
+
+    # download if input is cpu
+    if not clip.gpu_resident:
+        luma_grain = core.std.GPUDownload(luma_grain)
     
     # merge grain
     if (opacity_dark == opacity_mid == opacity_bright):
@@ -129,8 +109,8 @@ def overlay(clip, grain, blend_mode="overlay", size=1.0, blur=0.0, opacity=1.0, 
     """Overlays a grain clip on top of a base clip. Automatically loops the grain clip, crops if too large or stacks if too small.
 
     Args:
-        clip: Clip to apply grain to. Must be in YUV or GRAY format.
-        grain: Grain clip to overlay. This is expected to be grain on a 50% gray background. Must be in YUV or GRAY format.
+        clip: Clip to apply grain to. Must be in YUV or GRAY format. Can be CPU or GPU residency.
+        grain: Grain on a 50% gray background. Must match the base clip's format and residency.
         blend_mode: Method used to blend the grain clip with the base clip.
             * `grainshow` Shows the grain without blending.  
             * `grainmerge` Grain is applied everywhere with the same impact.  
@@ -161,6 +141,8 @@ def overlay(clip, grain, blend_mode="overlay", size=1.0, blur=0.0, opacity=1.0, 
         raise ValueError("vs_grain.overlay: Grain must be in YUV or GRAY format.")
     if clip.format.id != grain.format.id:
         raise ValueError("vs_grain.overlay: Base clip and grain clip must have the same format.")
+    if clip.gpu_resident != grain.gpu_resident:
+        raise ValueError("vs_grain.overlay: Base clip and grain clip must be on the same device. CPU and GPU clips can not be mixed.")
     if not (0.1 <= size <= 10.0):
         raise ValueError("vs_grain.overlay: Size factor must be in the 0.1-10 range with 1.0 meaning no resizing.")
     if blur < 0:
@@ -257,22 +239,22 @@ def overlay(clip, grain, blend_mode="overlay", size=1.0, blur=0.0, opacity=1.0, 
 
         # when clip is YUV and float, shift UV planes into 0-1 range
         if (clip.format.color_family == vs.YUV and clip.format.sample_type == vs.FLOAT) and plane in (1, 2):
-            pre   = f"x 0.5 + xs! y 0.5 + ys!"  # shift both inputs up and store
+            pre   = "x 0.5 + xs! y 0.5 + ys!"  # shift both inputs up and store
             main  = blend_expr.format(X="xs@", Y="ys@", neutral=neutrals[plane], peak=peaks[plane], factor=factors[plane])
-            post  = "0.5 -"                     # shift result back down
+            post  = "0.5 -"                    # shift result back down
             blend = f"{pre} {main} {post}"
         # for normal planes just use x and y directly
         else:
             blend = blend_expr.format(X="x",   Y="y",   neutral=neutrals[plane], peak=peaks[plane], factor=factors[plane])
 
         # if opacity is uniform, merge directly with the expression
-        if uniform_opacity:
+        if uniform_opacity and opacity_mid != 1.0:
             exprs[plane] = f"x {blend} x - {opacity_mid} * +"
         else:
             exprs[plane] = blend
 
     # merge grain onto clip with build exprs
-    grain = core.akarin.Expr([clip, grain], expr=exprs)
+    grain = core.zexpr.Expr([clip, grain], expr=exprs)
     if uniform_opacity:
         return grain
 
@@ -283,4 +265,4 @@ def overlay(clip, grain, blend_mode="overlay", size=1.0, blur=0.0, opacity=1.0, 
     mask = _opacity_mask(mask, opacity_dark, opacity_mid, opacity_bright, peaks[0])
 
     # merge grain onto clip
-    return _masked_merge(clip, grain, mask, planes=planes)
+    return core.std.MaskedMerge(clip, grain, mask, planes=planes)
