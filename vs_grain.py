@@ -62,7 +62,7 @@ def _fast_check(width, height, iterations, size, blur):
     return None
 
 
-def fgrain(clip, iterations=800, size=0.1, deviation=0.0, blur=0.8, opacity=1.5, fast=True):
+def fgrain(clip: vs.VideoNode, iterations: int = 800, size: float = 0.1, deviation: float = 0.0, blur: float = 0.8, opacity: float | list[float] = 1.5, fast: bool = True) -> vs.VideoNode:
     """Realistic film grain generator. Grain is only applied to luma.
 
     Args:
@@ -146,7 +146,7 @@ def fgrain(clip, iterations=800, size=0.1, deviation=0.0, blur=0.8, opacity=1.5,
     return luma_grain
 
 
-def overlay(clip, grain, blend_mode="overlay", size=1.0, blur=0.0, opacity=1.0, planes=None):
+def overlay(clip: vs.VideoNode, grain: vs.VideoNode, blend_mode: str = "overlay", size: float = 1.0, blur: float = 0.0, opacity: float | list[float] = 1.0, planes: int | list[int] | None = None) -> vs.VideoNode:
     """Overlays a grain clip on top of a base clip. Automatically loops the grain clip, crops if too large or stacks if too small.
 
     Args:
